@@ -1,5 +1,8 @@
 #include <gtest/gtest.h>
 #include <memory>
+#include <thread>
+#include <atomic>
+#include <chrono>
 
 #include "common/OPCUATestBase.h"
 #include "opcua/OPCUAClient.h"
@@ -212,6 +215,131 @@ TEST_F(CustomVariableTest, ReadCustomVariables) {
     ReadResult floatResult = client->readNode(getTestNodeId(2002));
     EXPECT_TRUE(floatResult.success);
     EXPECT_TRUE(floatResult.value.find("2.7") != std::string::npos);
+}
+
+// -------------------------------------------------------------------------
+// Regression tests for the "doesn't reconnect" bug. Each test pins down a
+// specific invariant that, if violated, can lead to the client appearing
+// connected forever (and therefore never triggering reconnection logic).
+// -------------------------------------------------------------------------
+
+// disconnect() must be safe and effective from any internal state. Earlier
+// versions skipped UA_Client_disconnect when the bridge thought the state
+// was DISCONNECTED/CONNECTION_ERROR, leaving the underlying SecureChannel
+// half-open and breaking the next connect() attempt.
+TEST_F(OPCUAClientTest, DisconnectIsIdempotentAcrossStates) {
+    auto client = createConnectedOPCClient();
+    ASSERT_NE(client, nullptr);
+    EXPECT_TRUE(client->isConnected());
+
+    // First disconnect from CONNECTED.
+    client->disconnect();
+    EXPECT_FALSE(client->isConnected());
+    EXPECT_EQ(client->getConnectionState(), OPCUAClient::ConnectionState::DISCONNECTED);
+
+    // Second disconnect from DISCONNECTED — must NOT crash and must remain
+    // safe to call (idempotent).
+    EXPECT_NO_THROW(client->disconnect());
+    EXPECT_FALSE(client->isConnected());
+
+    // After full reset, reconnecting must still succeed.
+    EXPECT_TRUE(client->connect());
+    EXPECT_TRUE(client->isConnected());
+}
+
+// markDisconnected() forces the visible state to DISCONNECTED so that the
+// reconnection monitor will trigger even when open62541 has not yet fired
+// its state callback. It must be a no-op when not currently CONNECTED.
+TEST_F(OPCUAClientTest, MarkDisconnectedForcesStateOnlyWhenConnected) {
+    auto client = createConnectedOPCClient();
+    ASSERT_NE(client, nullptr);
+    EXPECT_TRUE(client->isConnected());
+
+    // From CONNECTED -> DISCONNECTED.
+    client->markDisconnected(UA_STATUSCODE_BADCONNECTIONCLOSED);
+    EXPECT_FALSE(client->isConnected());
+    EXPECT_EQ(client->getConnectionState(), OPCUAClient::ConnectionState::DISCONNECTED);
+
+    // Calling again from DISCONNECTED must NOT change anything (no flapping).
+    OPCUAClient::ConnectionState before = client->getConnectionState();
+    client->markDisconnected(UA_STATUSCODE_BADSERVERNOTCONNECTED);
+    EXPECT_EQ(client->getConnectionState(), before);
+}
+
+// The withClient helper must serialize concurrent UA_Client* access with
+// the read path. We hammer it from multiple threads alongside reads; the
+// invariant is "no crash and the connection state remains CONNECTED".
+TEST_F(OPCUAClientTest, WithClientSerializesConcurrentAccess) {
+    auto client = createConnectedOPCClient();
+    ASSERT_NE(client, nullptr);
+
+    std::atomic<bool> stop{false};
+    std::atomic<int> readCount{0};
+    std::atomic<int> withCount{0};
+
+    std::thread reader([&]() {
+        while (!stop.load()) {
+            auto r = client->readNode(getTestNodeId(1001));
+            (void)r;
+            ++readCount;
+        }
+    });
+
+    std::thread iterator([&]() {
+        while (!stop.load()) {
+            UA_StatusCode s = client->withClient([](UA_Client* c) {
+                return UA_Client_run_iterate(c, 1);
+            });
+            (void)s;
+            ++withCount;
+        }
+    });
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    stop.store(true);
+    reader.join();
+    iterator.join();
+
+    EXPECT_GT(readCount.load(), 0);
+    EXPECT_GT(withCount.load(), 0);
+    EXPECT_TRUE(client->isConnected())
+        << "Concurrent access broke the connection state";
+}
+
+// tryWithClient must not block when the client lock is contended.
+TEST_F(OPCUAClientTest, TryWithClientReturnsFalseUnderContention) {
+    auto client = createConnectedOPCClient();
+    ASSERT_NE(client, nullptr);
+
+    std::atomic<bool> holdingLock{false};
+    std::atomic<bool> release{false};
+
+    // Hold the client lock from another thread for a while.
+    std::thread blocker([&]() {
+        client->withClient([&](UA_Client*) -> UA_StatusCode {
+            holdingLock.store(true);
+            while (!release.load()) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
+            return UA_STATUSCODE_GOOD;
+        });
+    });
+
+    // Wait for the blocker to acquire the lock.
+    while (!holdingLock.load()) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+
+    // Now tryWithClient should fail fast without waiting.
+    bool acquired = client->tryWithClient([](UA_Client*) {});
+    EXPECT_FALSE(acquired);
+
+    release.store(true);
+    blocker.join();
+
+    // After the blocker is gone, tryWithClient should succeed.
+    acquired = client->tryWithClient([](UA_Client*) {});
+    EXPECT_TRUE(acquired);
 }
 
 } // namespace test

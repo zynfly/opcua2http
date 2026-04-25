@@ -138,14 +138,31 @@ void OPCUAClient::disconnect() {
         return;
     }
 
-    if (connectionState_ == ConnectionState::CONNECTED ||
-        connectionState_ == ConnectionState::CONNECTING) {
+    // Always issue UA_Client_disconnect to fully reset open62541's internal
+    // SecureChannel/session state. It is documented as safe to call from any
+    // state, and skipping it after a CONNECTION_ERROR was leaving the
+    // underlying socket / SecureChannel in a half-open state, which made the
+    // next UA_Client_connect fail repeatedly with the same error.
+    spdlog::info("Disconnecting from OPC UA server");
+    UA_Client_disconnect(client_);
+    updateConnectionState(ConnectionState::DISCONNECTED);
+    connectionHealthy_ = false;
+}
 
-        spdlog::info("Disconnecting from OPC UA server");
-        UA_Client_disconnect(client_);
-        updateConnectionState(ConnectionState::DISCONNECTED);
-        connectionHealthy_ = false;
+void OPCUAClient::markDisconnected(UA_StatusCode statusCode) {
+    // Force the visible state to DISCONNECTED without touching UA_Client_*.
+    // This is used by the reconnection monitor when run_iterate returns a
+    // fatal status (e.g. BadConnectionClosed) but open62541 has not yet
+    // fired the state callback. Without this hook the monitoring loop would
+    // keep believing the connection is healthy and never enter the reconnect
+    // branch.
+    if (connectionState_.load() != ConnectionState::CONNECTED) {
+        return; // already in a non-connected state, nothing to do
     }
+    spdlog::warn("Forcing DISCONNECTED state due to status: {}",
+                 statusCodeToString(statusCode));
+    updateConnectionState(ConnectionState::DISCONNECTED, statusCode);
+    connectionHealthy_ = false;
 }
 
 bool OPCUAClient::isConnected() const {
@@ -280,35 +297,46 @@ void OPCUAClient::stateCallback(UA_Client *client,
 
     OPCUAClient* self = static_cast<OPCUAClient*>(config->clientContext);
 
-    ConnectionState newState = ConnectionState::DISCONNECTED;
+    // Default to "no change" instead of DISCONNECTED. open62541 fires this
+    // callback for every intermediate channel/session state (HEL_SENT,
+    // ACK_SENT, OPN_SENT, CLOSING, ...). Returning DISCONNECTED on any
+    // unrecognized combination caused spurious "connection lost" detections
+    // that thrashed the reconnect logic and corrupted internal client state.
+    ConnectionState newState = self->connectionState_.load();
 
-    // Handle session states according to open62541 documentation
-    switch(sessionState) {
-    case UA_SESSIONSTATE_ACTIVATED:
-        if (channelState == UA_SECURECHANNELSTATE_OPEN) {
-            newState = ConnectionState::CONNECTED;
-            spdlog::info("Session activated - connection established");
-        }
-        break;
-    case UA_SESSIONSTATE_CLOSED:
-        // This is triggered when server closes abnormally
+    // Channel-level CLOSED is the authoritative "we are not connected"
+    // signal — handle it first regardless of session state.
+    if (channelState == UA_SECURECHANNELSTATE_CLOSED) {
         newState = ConnectionState::DISCONNECTED;
-        spdlog::warn("Session closed - server disconnected abnormally");
-        break;
-    case UA_SESSIONSTATE_CREATE_REQUESTED:
-    case UA_SESSIONSTATE_CREATED:
-        newState = ConnectionState::CONNECTING;
-        break;
-    default:
-        // Handle other states based on channel state
-        if (channelState == UA_SECURECHANNELSTATE_OPEN) {
-            newState = ConnectionState::CONNECTING;
-        } else if (channelState == UA_SECURECHANNELSTATE_CLOSED) {
+    } else {
+        switch (sessionState) {
+        case UA_SESSIONSTATE_ACTIVATED:
+            if (channelState == UA_SECURECHANNELSTATE_OPEN) {
+                newState = ConnectionState::CONNECTED;
+                spdlog::info("Session activated - connection established");
+            }
+            // Otherwise the channel is in some intermediate state (e.g.
+            // being renewed). Keep the previous state until the channel
+            // transition resolves one way or the other.
+            break;
+        case UA_SESSIONSTATE_CLOSED:
             newState = ConnectionState::DISCONNECTED;
-        } else if (recoveryStatus != UA_STATUSCODE_GOOD) {
-            newState = ConnectionState::CONNECTION_ERROR;
+            spdlog::warn("Session closed - server disconnected abnormally");
+            break;
+        case UA_SESSIONSTATE_CREATE_REQUESTED:
+        case UA_SESSIONSTATE_CREATED:
+            newState = ConnectionState::CONNECTING;
+            break;
+        default:
+            if (channelState == UA_SECURECHANNELSTATE_OPEN) {
+                // Channel is up but session not yet activated.
+                newState = ConnectionState::CONNECTING;
+            } else if (recoveryStatus != UA_STATUSCODE_GOOD) {
+                newState = ConnectionState::CONNECTION_ERROR;
+            }
+            // Otherwise: keep current state.
+            break;
         }
-        break;
     }
 
     // Log state changes for debugging

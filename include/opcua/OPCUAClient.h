@@ -6,6 +6,7 @@
 #include <mutex>
 #include <functional>
 #include <chrono>
+#include <type_traits>
 
 #include <open62541/client.h>
 #include <open62541/client_config_default.h>
@@ -64,6 +65,47 @@ public:
     UA_StatusCode runIterate(uint16_t timeoutMs = 0);
     const std::string& getEndpoint() const;
     std::string getConnectionInfo() const;
+
+    // Serialize all open62541 client API access through this helper.
+    // open62541's UA_Client is not thread-safe: every call site that uses
+    // the raw UA_Client* must hold clientMutex_. The action receives a
+    // valid UA_Client* (non-null) and must not retain it past the call.
+    // Returns the action's return value, or a default-constructed value if
+    // the client is gone (no-op for void-returning actions).
+    template <typename F>
+    auto withClient(F&& action) -> decltype(action(static_cast<UA_Client*>(nullptr))) {
+        using R = decltype(action(static_cast<UA_Client*>(nullptr)));
+        std::lock_guard<std::mutex> lock(clientMutex_);
+        if constexpr (std::is_void_v<R>) {
+            if (client_) {
+                action(client_);
+            }
+            return;
+        } else {
+            if (!client_) {
+                return R{};
+            }
+            return action(client_);
+        }
+    }
+
+    // Try-lock variant: returns false immediately if another thread holds
+    // the client lock. Useful for opportunistic background work that must
+    // not block real requests. On success, runs `action(UA_Client*)`.
+    template <typename F>
+    bool tryWithClient(F&& action) {
+        std::unique_lock<std::mutex> lock(clientMutex_, std::try_to_lock);
+        if (!lock.owns_lock() || !client_) {
+            return false;
+        }
+        action(client_);
+        return true;
+    }
+
+    // Force the connection state to DISCONNECTED (used by the reconnection
+    // manager when runIterate reports a fatal status code, so we don't
+    // depend solely on open62541 firing the state callback).
+    void markDisconnected(UA_StatusCode statusCode = UA_STATUSCODE_BADCONNECTIONCLOSED);
 
 private:
     UA_Client* client_;

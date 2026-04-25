@@ -7,6 +7,12 @@
 #include <cstring>
 #include <thread>
 
+// All UA_Client_* calls in this file MUST be issued through
+// opcClient_->withClient(...) so they share OPCUAClient::clientMutex_ with
+// reads, runIterate, connect, and disconnect. open62541's UA_Client is not
+// thread-safe and unsynchronized concurrent access was the underlying cause
+// of "looks connected but never recovers" failures.
+
 namespace opcua2http {
 
 SubscriptionManager::SubscriptionManager(OPCUAClient* opcClient, CacheManager* cacheManager, int itemExpireMinutes)
@@ -42,12 +48,14 @@ SubscriptionManager::~SubscriptionManager() {
     // Clear all monitored items and subscription
     clearAllMonitoredItems();
     
-    // Additional safety: ensure subscription is deleted from client
+    // Additional safety: ensure subscription is deleted from client.
+    // Run under the client lock so we don't race with reads / runIterate
+    // during shutdown.
     if (subscriptionId_ != 0 && opcClient_ && opcClient_->isConnected()) {
-        UA_Client* client = opcClient_->getClient();
-        if (client) {
-            UA_Client_Subscriptions_deleteSingle(client, subscriptionId_);
-        }
+        UA_UInt32 sid = subscriptionId_;
+        opcClient_->withClient([sid](UA_Client* client) {
+            return UA_Client_Subscriptions_deleteSingle(client, sid);
+        });
     }
     
     // Reset subscription ID to prevent any further use
@@ -268,45 +276,57 @@ bool SubscriptionManager::recreateAllMonitoredItems() {
         logActivity(recreateOss.str());
     }
     
-    // Get list of node IDs to recreate
+    // Snapshot the node IDs that need recreating BEFORE clearing tracking.
+    // Important: do NOT erase entries that fail to recreate — they must
+    // remain in monitoredItems_ so that the next reconnection cycle tries
+    // them again. Previous behavior wiped the table first, so any node that
+    // failed during recovery was permanently lost from the bridge.
     std::vector<std::string> nodeIds;
+    nodeIds.reserve(monitoredItems_.size());
     for (const auto& pair : monitoredItems_) {
         nodeIds.push_back(pair.first);
     }
-    
-    // Clear current monitored items tracking
-    monitoredItems_.clear();
+
+    // Drop only the server-assigned IDs / handles; keep the node IDs.
     handleToNodeId_.clear();
-    
-    // Recreate each monitored item
+    for (auto& pair : monitoredItems_) {
+        pair.second.monitoredItemId = 0;
+        pair.second.clientHandle = 0;
+        pair.second.isActive = false;
+    }
+
     bool allSuccess = true;
+    size_t recoveredCount = 0;
     for (const std::string& nodeId : nodeIds) {
         UA_MonitoredItemCreateResult result = createMonitoredItem(nodeId);
         if (result.statusCode == UA_STATUSCODE_GOOD) {
-            UA_UInt32 clientHandle = getNextClientHandle() - 1; // We just incremented it in createMonitoredItem
+            UA_UInt32 clientHandle = getNextClientHandle() - 1;
             MonitoredItemInfo info(nodeId, result.monitoredItemId, clientHandle);
             monitoredItems_[nodeId] = info;
             handleToNodeId_[clientHandle] = nodeId;
-            
-            // Ensure cache knows about the subscription
             cacheManager_->setSubscriptionStatus(nodeId, true);
+            ++recoveredCount;
         } else {
             std::ostringstream oss;
-            oss << "Failed to recreate monitored item for node " << nodeId 
-                << ": " << UA_StatusCode_name(result.statusCode);
+            oss << "Failed to recreate monitored item for node " << nodeId
+                << ": " << UA_StatusCode_name(result.statusCode)
+                << " (will retry on next reconnect)";
             logActivity(oss.str(), true);
             allSuccess = false;
             totalErrors_.fetch_add(1);
+            // Leave the node in monitoredItems_ as inactive so the next
+            // reconnect attempt picks it up again.
         }
     }
-    
+
     std::ostringstream oss;
-    oss << "Recreated " << monitoredItems_.size() << " monitored items";
+    oss << "Recreated " << recoveredCount << "/" << nodeIds.size()
+        << " monitored items";
     if (!allSuccess) {
-        oss << " (some failures occurred)";
+        oss << " (will retry the rest on next reconnect)";
     }
     logActivity(oss.str(), !allSuccess);
-    
+
     updateActivity();
     return allSuccess;
 }
@@ -421,19 +441,17 @@ bool SubscriptionManager::clearAllMonitoredItems() {
     // First mark as inactive to prevent callbacks
     subscriptionActive_.store(false);
     
-    // Delete all monitored items
-    if (opcClient_ && opcClient_->isConnected()) {
-        UA_Client* client = opcClient_->getClient();
-        if (client && subscriptionId_ != 0) {
-            for (const auto& pair : monitoredItems_) {
-                deleteMonitoredItem(pair.second.monitoredItemId);
-                if (cacheManager_) {
-                    cacheManager_->setSubscriptionStatus(pair.first, false);
-                }
-            }
-            
-            // Delete the subscription itself
-            UA_Client_Subscriptions_deleteSingle(client, subscriptionId_);
+    // Drop the subscription on the server (cascades to its monitored items)
+    // under the client lock so we don't race with reads/runIterate.
+    if (opcClient_ && opcClient_->isConnected() && subscriptionId_ != 0) {
+        const UA_UInt32 sid = subscriptionId_;
+        opcClient_->withClient([sid](UA_Client* client) {
+            return UA_Client_Subscriptions_deleteSingle(client, sid);
+        });
+    }
+    if (cacheManager_) {
+        for (const auto& pair : monitoredItems_) {
+            cacheManager_->setSubscriptionStatus(pair.first, false);
         }
     }
     
@@ -635,39 +653,40 @@ void SubscriptionManager::subscriptionStatusChangeCallback(UA_Client *client, UA
 
 UA_CreateSubscriptionResponse SubscriptionManager::createOPCSubscription() {
     UA_CreateSubscriptionRequest request = UA_CreateSubscriptionRequest_default();
-    
-    // Set subscription parameters
-    request.requestedPublishingInterval = 1000.0;  // 1 second
-    request.requestedLifetimeCount = 10000;        // 10000 * publishing interval
-    request.requestedMaxKeepAliveCount = 10;       // 10 * publishing interval
-    request.maxNotificationsPerPublish = 0;        // No limit
+
+    request.requestedPublishingInterval = 1000.0;
+    request.requestedLifetimeCount = 10000;
+    request.requestedMaxKeepAliveCount = 10;
+    request.maxNotificationsPerPublish = 0;
     request.publishingEnabled = true;
     request.priority = 0;
-    
-    UA_Client* client = opcClient_->getClient();
-    if (!client) {
-        UA_CreateSubscriptionResponse response;
-        UA_CreateSubscriptionResponse_init(&response);
-        response.responseHeader.serviceResult = UA_STATUSCODE_BADINTERNALERROR;
+
+    UA_CreateSubscriptionResponse response;
+    UA_CreateSubscriptionResponse_init(&response);
+    response.responseHeader.serviceResult = UA_STATUSCODE_BADINTERNALERROR;
+
+    if (!opcClient_) {
         return response;
     }
-    
-    return UA_Client_Subscriptions_create(client, request, 
-                                        this,  // context
-                                        subscriptionStatusChangeCallback,
-                                        subscriptionInactivityCallback);
+
+    response = opcClient_->withClient([&](UA_Client* client) {
+        return UA_Client_Subscriptions_create(client, request,
+                                              this,
+                                              subscriptionStatusChangeCallback,
+                                              subscriptionInactivityCallback);
+    });
+    return response;
 }
 
 UA_MonitoredItemCreateResult SubscriptionManager::createMonitoredItem(const std::string& nodeId) {
     UA_MonitoredItemCreateResult result;
     UA_MonitoredItemCreateResult_init(&result);
-    
-    UA_Client* client = opcClient_->getClient();
-    if (!client) {
+
+    if (!opcClient_) {
         result.statusCode = UA_STATUSCODE_BADINTERNALERROR;
         return result;
     }
-    
+
     // Parse node ID
     UA_NodeId nodeIdUA = UA_NODEID_NULL;
     if (nodeId.find("ns=") == 0) {
@@ -716,39 +735,46 @@ UA_MonitoredItemCreateResult SubscriptionManager::createMonitoredItem(const std:
     request.requestedParameters.queueSize = 1;
     request.requestedParameters.discardOldest = true;
     
-    // Create the monitored item
-    result = UA_Client_MonitoredItems_createDataChange(client, subscriptionId_, 
-                                                     UA_TIMESTAMPSTORETURN_BOTH,
-                                                     request, this,
-                                                     dataChangeNotificationCallback, 
-                                                     nullptr);
-    
+    // Create the monitored item under the client lock so we don't race
+    // with reads/runIterate that share open62541's internal state.
+    const UA_UInt32 sid = subscriptionId_;
+    result = opcClient_->withClient([&](UA_Client* client) {
+        return UA_Client_MonitoredItems_createDataChange(
+            client, sid,
+            UA_TIMESTAMPSTORETURN_BOTH,
+            request, this,
+            dataChangeNotificationCallback,
+            nullptr);
+    });
+
     // Clean up allocated node ID
     UA_NodeId_clear(&nodeIdUA);
-    
+
     return result;
 }
 
 bool SubscriptionManager::deleteMonitoredItem(UA_UInt32 monitoredItemId) {
-    UA_Client* client = opcClient_->getClient();
-    if (!client || !subscriptionActive_.load()) {
+    if (!opcClient_ || !subscriptionActive_.load()) {
         return false;
     }
-    
+
     UA_DeleteMonitoredItemsRequest request;
     UA_DeleteMonitoredItemsRequest_init(&request);
     request.subscriptionId = subscriptionId_;
     request.monitoredItemIdsSize = 1;
     request.monitoredItemIds = &monitoredItemId;
-    
-    UA_DeleteMonitoredItemsResponse response = UA_Client_MonitoredItems_delete(client, request);
-    
+
+    UA_DeleteMonitoredItemsResponse response =
+        opcClient_->withClient([&](UA_Client* client) {
+            return UA_Client_MonitoredItems_delete(client, request);
+        });
+
     bool success = (response.responseHeader.serviceResult == UA_STATUSCODE_GOOD) &&
                    (response.resultsSize > 0) &&
                    (response.results[0] == UA_STATUSCODE_GOOD);
-    
+
     UA_DeleteMonitoredItemsResponse_clear(&response);
-    
+
     return success;
 }
 

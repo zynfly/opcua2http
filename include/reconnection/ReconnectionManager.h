@@ -4,6 +4,7 @@
 #include <thread>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <functional>
 #include <mutex>
 
@@ -165,6 +166,15 @@ public:
      */
     std::chrono::milliseconds getTimeUntilNextAttempt() const;
 
+    /**
+     * @brief Wake the monitoring loop immediately so it re-evaluates
+     *        connection state without waiting for the next poll tick.
+     *
+     * Safe to call from any thread, including from inside an OPC UA state
+     * callback (does not touch OPCUAClient::clientMutex_).
+     */
+    void wake();
+
 private:
     // Core components
     OPCUAClient* opcClient_;                              // OPC UA client reference
@@ -182,9 +192,18 @@ private:
     std::atomic<bool> monitoring_;                       // Whether monitoring is active
     std::atomic<ReconnectionState> currentState_;       // Current reconnection state
     mutable std::mutex stateMutex_;                      // Mutex for thread-safe state access
+
+    // Wake mechanism: lets the monitoring loop sleep efficiently and be
+    // woken instantly when the OPC UA state changes (via OPCUAClient's
+    // state change callback) or when monitoring is being stopped, instead
+    // of the previous 100ms busy-poll.
+    mutable std::mutex wakeMutex_;
+    mutable std::condition_variable wakeCv_;
+    std::atomic<bool> wakeRequested_{false};
     
     // Reconnection state
     std::atomic<bool> reconnecting_;                     // Whether currently reconnecting
+    std::atomic<bool> subscriptionRecoveryPending_{false}; // Some monitored items still need re-creation
     std::atomic<int> currentRetryAttempt_;              // Current retry attempt number
     std::chrono::steady_clock::time_point lastAttemptTime_; // Last reconnection attempt time
     std::chrono::steady_clock::time_point disconnectionTime_; // When disconnection was detected
