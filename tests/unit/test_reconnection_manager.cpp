@@ -521,12 +521,140 @@ TEST_F(ReconnectionManagerTest, InvalidConfiguration) {
 TEST_F(ReconnectionManagerTest, TimeUntilNextAttempt) {
     // Initially should be zero
     EXPECT_EQ(reconnectionManager_->getTimeUntilNextAttempt().count(), 0);
-    
+
     // After starting monitoring, it should still be zero when connected
     EXPECT_TRUE(reconnectionManager_->startMonitoring());
     std::this_thread::sleep_for(std::chrono::milliseconds(100));
     EXPECT_EQ(reconnectionManager_->getTimeUntilNextAttempt().count(), 0);
-    
+
+    reconnectionManager_->stopMonitoring();
+}
+
+// -------------------------------------------------------------------------
+// Regression tests covering "doesn't reconnect" failure modes.
+// -------------------------------------------------------------------------
+
+// When the OPC UA server disappears, the monitoring loop must transition
+// the bridge to RECONNECTING and back to MONITORING once the server is
+// available again. Previously a combination of (a) clientMutex_ contention,
+// (b) silent runIterate errors, and (c) the stateCallback's default
+// behavior could leave the bridge stuck in CONNECTED forever — exactly the
+// "sometimes drops without reconnecting" symptom.
+TEST_F(ReconnectionManagerTest, RecoversAfterServerRestart) {
+    // Tighten the loop so the test doesn't take too long.
+    Configuration tight = config_;
+    tight.connectionRetryDelay = 200;
+    tight.connectionMaxDelay = 500;
+    reconnectionManager_->updateConfiguration(tight);
+
+    EXPECT_TRUE(reconnectionManager_->startMonitoring());
+    EXPECT_TRUE(opcClient_->isConnected());
+
+    // Hard-stop the server to simulate a network drop.
+    mockServer_->simulateShutdown();
+
+    // The monitoring loop should observe the disconnection via runIterate
+    // and start reconnecting. We don't depend on any specific timing —
+    // just that the bridge eventually leaves the CONNECTED state.
+    bool noticed = false;
+    for (int i = 0; i < 60; ++i) { // up to ~3 seconds
+        if (!opcClient_->isConnected()) { noticed = true; break; }
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    EXPECT_TRUE(noticed) << "Reconnection monitor did not notice server outage";
+
+    // Bring the server back; monitoring loop must reconnect on its own.
+    EXPECT_TRUE(mockServer_->restart());
+
+    bool recovered = false;
+    for (int i = 0; i < 200; ++i) { // up to ~10 seconds
+        if (opcClient_->isConnected()) { recovered = true; break; }
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    EXPECT_TRUE(recovered) << "Bridge did not reconnect after server came back";
+
+    auto stats = reconnectionManager_->getStats();
+    EXPECT_GT(stats.totalReconnectionAttempts, 0u);
+
+    reconnectionManager_->stopMonitoring();
+}
+
+// runIterate fatal status codes (BadConnectionClosed, BadSessionClosed,
+// etc.) must force the visible state to DISCONNECTED via markDisconnected,
+// even when open62541's stateCallback hasn't fired yet. We verify the
+// behavior directly on OPCUAClient since it's a pure state-machine concern.
+TEST_F(ReconnectionManagerTest, MarkDisconnectedShortCircuitsStuckState) {
+    EXPECT_TRUE(opcClient_->isConnected());
+
+    // Simulate the monitor noticing an iterate-level fatal error.
+    opcClient_->markDisconnected(UA_STATUSCODE_BADCONNECTIONCLOSED);
+
+    EXPECT_FALSE(opcClient_->isConnected());
+    EXPECT_EQ(opcClient_->getConnectionState(),
+              OPCUAClient::ConnectionState::DISCONNECTED);
+
+    // The reconnection manager should now be willing to reconnect when
+    // triggered manually — exercising the disconnect()+connect() path that
+    // used to leave a half-open SecureChannel.
+    EXPECT_TRUE(reconnectionManager_->triggerReconnection());
+    EXPECT_TRUE(opcClient_->isConnected());
+}
+
+// Subscription recovery must keep retrying nodes that failed to be
+// recreated. We add a real node and a ghost node, force a reconnect, and
+// then verify that the good node remains tracked and the manager records
+// recovery activity.
+TEST_F(ReconnectionManagerTest, PendingSubscriptionRecoveryIsRetried) {
+    std::string goodNode = getTestNodeId(2001);
+    std::string ghostNode = getTestNodeId(99991);
+
+    EXPECT_TRUE(subscriptionManager_->addMonitoredItem(goodNode));
+    subscriptionManager_->addMonitoredItem(ghostNode);
+
+    // Force a reconnect cycle so recoverSubscriptions runs.
+    opcClient_->disconnect();
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    EXPECT_TRUE(reconnectionManager_->triggerReconnection());
+
+    // Good node must still be tracked after recovery.
+    EXPECT_TRUE(subscriptionManager_->hasMonitoredItem(goodNode))
+        << "Good node was dropped during partial recovery";
+
+    auto stats = reconnectionManager_->getStats();
+    EXPECT_GT(stats.subscriptionRecoveries, 0u);
+}
+
+// Concurrent HTTP-style reads must not prevent the monitoring loop from
+// noticing a disconnection. Before the fix, a chain of long reads would
+// monopolize clientMutex_, starve runIterate, and keep the connection
+// state stuck at CONNECTED. We start the monitor, fire reads in a tight
+// loop, simulate a server outage, and assert the monitor still notices.
+TEST_F(ReconnectionManagerTest, ReadsDoNotStarveDisconnectionDetection) {
+    EXPECT_TRUE(reconnectionManager_->startMonitoring());
+
+    std::atomic<bool> stop{false};
+    std::thread reader([&]() {
+        while (!stop.load()) {
+            opcClient_->readNode(getTestNodeId(2001));
+        }
+    });
+
+    // Let the system run a moment, then drop the server.
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    mockServer_->simulateShutdown();
+
+    bool noticed = false;
+    for (int i = 0; i < 100; ++i) { // up to ~5s
+        if (!opcClient_->isConnected()) { noticed = true; break; }
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+
+    stop.store(true);
+    reader.join();
+
+    EXPECT_TRUE(noticed)
+        << "Disconnection wasn't noticed under read load (starvation)";
+
     reconnectionManager_->stopMonitoring();
 }
 

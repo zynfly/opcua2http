@@ -290,9 +290,20 @@ void ReconnectionManager::monitoringLoop() {
 
     while (monitoring_.load()) {
         try {
-            // CRITICAL: Process network events to detect connection state changes
-            // Without this, the client cannot detect when server goes down or comes back up
-            opcClient_->runIterate(10);
+            // CRITICAL: Process network events to detect connection state changes.
+            // Without this, the client cannot detect when the server goes
+            // down or comes back up. Capture the status code so we can
+            // catch fatal connection errors that open62541's stateCallback
+            // hasn't reported yet (it may be deferred until the next
+            // iterate, and we'd otherwise stay stuck in CONNECTED).
+            UA_StatusCode iterStatus = opcClient_->runIterate(10);
+            if (iterStatus == UA_STATUSCODE_BADCONNECTIONCLOSED ||
+                iterStatus == UA_STATUSCODE_BADSERVERNOTCONNECTED ||
+                iterStatus == UA_STATUSCODE_BADSECURECHANNELCLOSED ||
+                iterStatus == UA_STATUSCODE_BADSESSIONCLOSED ||
+                iterStatus == UA_STATUSCODE_BADSESSIONIDINVALID) {
+                opcClient_->markDisconnected(iterStatus);
+            }
 
             bool isConnected = checkConnectionStatus();
 
@@ -342,6 +353,17 @@ void ReconnectionManager::monitoringLoop() {
                 }
             } else {
                 updateState(ReconnectionState::MONITORING);
+
+                // If a previous reconnection only partially restored
+                // subscriptions, keep retrying the leftover items while we
+                // are healthy. Otherwise they would only be retried after
+                // the next disconnection, which can be hours away.
+                if (isConnected && subscriptionRecoveryPending_.load()) {
+                    if (recoverSubscriptions()) {
+                        logActivity("Deferred subscription recovery completed");
+                        subscriptionRecoveryPending_.store(false);
+                    }
+                }
             }
 
             wasConnected = isConnected;
@@ -438,12 +460,19 @@ bool ReconnectionManager::attemptReconnection() {
                 handleConnectionStateChange(true, true);
             }
 
-            // Attempt to recover subscriptions
+            // Attempt to recover subscriptions. A partial failure here used
+            // to be silently swallowed, which made the reconnection look
+            // successful even though some monitored items never came back.
+            // Now we keep `success` true (the connection itself is up) but
+            // schedule another monitoring iteration so the leftover items
+            // get retried on the next pass — recreateAllMonitoredItems()
+            // preserves them in the tracking table.
             if (recoverSubscriptions()) {
                 logActivity("Subscription recovery completed successfully");
+                subscriptionRecoveryPending_.store(false);
             } else {
-                logActivity("Subscription recovery failed", true);
-                // Don't fail the entire reconnection for subscription recovery failure
+                logActivity("Subscription recovery partial — remaining items will be retried", true);
+                subscriptionRecoveryPending_.store(true);
             }
         } else {
             failedReconnections_.fetch_add(1);

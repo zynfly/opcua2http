@@ -185,6 +185,7 @@ private:
     
     // Reconnection state
     std::atomic<bool> reconnecting_;                     // Whether currently reconnecting
+    std::atomic<bool> subscriptionRecoveryPending_{false}; // Some monitored items still need re-creation
     std::atomic<int> currentRetryAttempt_;              // Current retry attempt number
     std::chrono::steady_clock::time_point lastAttemptTime_; // Last reconnection attempt time
     std::chrono::steady_clock::time_point disconnectionTime_; // When disconnection was detected
